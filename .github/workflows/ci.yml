@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Formatting and vet
+        run: test -z "$(gofmt -l .)" && go vet ./...
+      - name: Tests with the race detector
+        run: go test -race ./...
+      - name: Feed the parser random packets for 20 seconds
+        run: go test ./internal/wire -fuzz FuzzParse -fuzztime 20s
+      - run: go build -o dnsr ./cmd/dnsr
+      - name: Find real names, starting from the real root servers
+        run: |
+          ./dnsr query -trace www.kca.ac.ke
+          ./dnsr query example.com AAAA
+          ./dnsr query gmail.com MX
+          ./dnsr query no-such-name.example.com | grep NXDOMAIN
+      - name: Serve, and ask with dig
+        run: |
+          ./dnsr serve > log.txt 2>&1 & pid=$!
+          sleep 1
+          dig @127.0.0.1 -p 5353 example.com A | tee first.txt
+          dig @127.0.0.1 -p 5353 example.com A | grep 'Query time'
+          dig @127.0.0.1 -p 5353 +tcp example.com A +short | grep -E '^[0-9.]+$'
+          grep -q 'status: NOERROR' first.txt
+          kill $pid; wait $pid || true
+          cat log.txt
+          grep -q '2 cache hits\|cached=true' log.txt
